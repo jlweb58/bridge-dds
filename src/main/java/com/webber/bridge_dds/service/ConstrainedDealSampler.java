@@ -12,6 +12,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Deals random completions of a partially known deal, subject to per-seat constraints.
@@ -22,7 +23,22 @@ import java.util.Random;
  * <p>
  * Not thread-safe; use one instance per thread.
  */
-class ConstrainedDealSampler {
+public class ConstrainedDealSampler {
+
+    /**
+     * Rejection sampling budget: a batch of n samples may try at most n * MAX_ATTEMPTS_PER_SAMPLE deals
+     * (roughly 1M attempts per second per thread). This bounds the work for very restrictive constraints.
+     */
+    private static final int MAX_ATTEMPTS_PER_SAMPLE = 10_000;
+
+    /**
+     * All batches give up once this many attempts (summed over the batches) have not produced a single
+     * matching deal, so that impossible constraints fail fast.
+     */
+    private static final long NO_MATCH_ABORT_ATTEMPTS = 1_000_000;
+
+    /** Attempts per sampler call between checks of the shared progress. */
+    private static final long ATTEMPT_CHUNK = 10_000;
 
     private final Map<Player, List<Card>> knownHands;
     private final Card[] cards;
@@ -37,7 +53,7 @@ class ConstrainedDealSampler {
      * @param knownHands  fully specified 13-card hands (must be disjoint)
      * @param constraints constraints for seats not in {@code knownHands}; unconstrained seats are dealt freely
      */
-    ConstrainedDealSampler(
+    public ConstrainedDealSampler(
             Map<Player, List<Card>> knownHands,
             Map<Player, HandGenerationParameters> constraints,
             HandParametersMatcher matcher,
@@ -63,19 +79,19 @@ class ConstrainedDealSampler {
         this.cards = EnumSet.complementOf(known).toArray(new Card[0]);
     }
 
-    boolean hasConstraints() {
+    public boolean hasConstraints() {
         return seatConstraints.length > 0;
     }
 
     /** Total number of deals tried so far (accepted and rejected). */
-    long attempts() {
+    public long attempts() {
         return attempts;
     }
 
     /**
      * @return a matching deal, or null if none was found within {@code maxAttempts} tries
      */
-    Deal sample(Random rng, long maxAttempts) {
+    public Deal sample(Random rng, long maxAttempts) {
         for (long a = 0; a < maxAttempts; a++) {
             attempts++;
 
@@ -85,6 +101,39 @@ class ConstrainedDealSampler {
             }
         }
         return null;
+    }
+
+    /**
+     * Samples up to {@code count} matching deals within the attempt budget for that many samples. Gives up
+     * early once {@code progress}, which is shared by all batches of one analysis, shows that many attempts
+     * have not produced a single match.
+     *
+     * @return the matching deals; fewer than {@code count} (possibly none) if the budget ran out
+     */
+    public List<Deal> sampleBatch(Random rng, int count, SamplingProgress progress) {
+        long attemptsPerSample = hasConstraints() ? MAX_ATTEMPTS_PER_SAMPLE : 1;
+        long maxAttempts = attempts + count * attemptsPerSample;
+
+        List<Deal> deals = new ArrayList<>(count);
+        while (deals.size() < count && attempts < maxAttempts) {
+            if (progress.matches().get() == 0 && progress.attempts().get() >= NO_MATCH_ABORT_ATTEMPTS) break;
+
+            long before = attempts;
+            Deal deal = sample(rng, Math.min(ATTEMPT_CHUNK, maxAttempts - before));
+            progress.attempts().addAndGet(attempts - before);
+            if (deal != null) {
+                progress.matches().incrementAndGet();
+                deals.add(deal);
+            }
+        }
+        return deals;
+    }
+
+    /** Sampling progress shared between all batches of one analysis. */
+    public record SamplingProgress(AtomicLong attempts, AtomicLong matches) {
+        public SamplingProgress() {
+            this(new AtomicLong(), new AtomicLong());
+        }
     }
 
     /**
