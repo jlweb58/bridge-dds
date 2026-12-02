@@ -37,9 +37,9 @@ import java.util.concurrent.Future;
 @Service
 public class OpeningLeadService {
 
-    static final int DEFAULT_SAMPLES = 500;
+    static final int DEFAULT_SAMPLES = 1000;
 
-    static final int MAX_SAMPLES = 2000;
+    static final int MAX_SAMPLES = 5000;
 
     static final int MAX_LEADS = 6;
 
